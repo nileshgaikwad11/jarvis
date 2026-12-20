@@ -2,8 +2,6 @@ package com.jarvis.assistant.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.graphics.Rect
-import android.os.Build
-import android.text.InputType
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 
@@ -12,7 +10,6 @@ class ScreenSnapshot(
     val text: String,
     val elements: Map<Int, AccessibilityNodeInfo>,
     val foregroundPackage: String?,
-    val windowId: Int? = null,
 )
 
 object ScreenReader {
@@ -23,38 +20,32 @@ object ScreenReader {
     fun capture(service: AccessibilityService, maxElements: Int = MAX_ELEMENTS): ScreenSnapshot {
         val elements = LinkedHashMap<Int, AccessibilityNodeInfo>()
         val out = StringBuilder()
-        // Every window, top first, as in the first versions: the app, and also the keyboard, permission prompts,
-        // "Open with" sheets and the notification shade, which are separate windows. Reading only the app window left
-        // phone control blind to them. Jarvis's own windows are skipped, and so is any window with a password field.
-        val windows = runCatching { service.windows }.getOrDefault(emptyList()).sortedByDescending { it.layer }
-        val roots = windows.mapNotNull { w ->
-            if (w.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) return@mapNotNull null
-            val root = w.root ?: return@mapNotNull null
-            if (root.packageName?.toString() == service.packageName) return@mapNotNull null
-            Triple(w, root, containsSensitiveContent(root))
+        var foreground: String? = null
+
+        val windows = runCatching { service.windows }.getOrDefault(emptyList())
+            .sortedByDescending { it.layer }
+        val roots: List<Pair<String, AccessibilityNodeInfo>> = if (windows.isNotEmpty()) {
+            windows.mapNotNull { w ->
+                val root = w.root ?: return@mapNotNull null
+                if (root.packageName == service.packageName) return@mapNotNull null
+                if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION && foreground == null) {
+                    foreground = root.packageName?.toString()
+                }
+                "${windowType(w.type)} window: ${w.title ?: root.packageName}" to root
+            }
+        } else {
+            listOfNotNull(service.rootInActiveWindow?.let { "Active window: ${it.packageName}" to it })
+                .also { foreground = it.firstOrNull()?.second?.packageName?.toString() }
         }
-        val app = roots.firstOrNull { it.first.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.first.isActive }
-            ?: roots.firstOrNull { it.first.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-        val foreground = app?.second?.packageName?.toString()
-        if (roots.isEmpty()) return ScreenSnapshot("No window is open yet. Wait a moment and look again.", elements, null)
 
         val screen = Rect().also { service.resources.displayMetrics.let { m -> it.set(0, 0, m.widthPixels, m.heightPixels) } }
         out.append("Screen size: ${screen.width()}x${screen.height()}. Foreground app: ${foreground ?: "unknown"}\n")
-        for ((w, root, private) in roots) {
-            out.append("-- ${windowType(w.type)} window: ${w.title ?: root.packageName} --\n")
-            if (private) { out.append("(private: this window has a password field, so its contents are not shown)\n"); continue }
+        for ((label, root) in roots) {
+            out.append("-- $label --\n")
             walk(root, 0, elements, out, screen, maxElements)
         }
-        if (elements.size >= maxElements) out.append("(more elements not shown; scroll or use look_at_screen)\n")
-        return ScreenSnapshot(out.toString(), elements, foreground, app?.first?.id)
-    }
-
-    private fun windowType(type: Int) = when (type) {
-        AccessibilityWindowInfo.TYPE_APPLICATION -> "App"
-        AccessibilityWindowInfo.TYPE_INPUT_METHOD -> "Keyboard"
-        AccessibilityWindowInfo.TYPE_SYSTEM -> "System"
-        AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> "Divider"
-        else -> "Overlay"
+        if (elements.size >= maxElements) out.append("(more elements not shown; scroll to see more)\n")
+        return ScreenSnapshot(out.toString(), elements, foreground)
     }
 
     private fun walk(
@@ -65,7 +56,7 @@ object ScreenReader {
         screen: Rect,
         maxElements: Int,
     ) {
-        if (depth >= 60 || elements.size >= maxElements || !node.isVisibleToUser || sensitive(node)) return
+        if (elements.size >= maxElements || !node.isVisibleToUser) return
         val bounds = Rect().also { node.getBoundsInScreen(it) }
         if (!Rect.intersects(bounds, screen)) return
 
@@ -107,35 +98,11 @@ object ScreenReader {
 
     private fun String.clean() = replace('\n', ' ').trim().let { if (it.length > MAX_TEXT) it.take(MAX_TEXT) + "…" else it }
 
-    private fun sensitive(node: AccessibilityNodeInfo): Boolean {
-        val type = node.inputType
-        val variation = type and InputType.TYPE_MASK_VARIATION
-        val passwordInput = when (type and InputType.TYPE_MASK_CLASS) {
-            InputType.TYPE_CLASS_TEXT -> variation in setOf(InputType.TYPE_TEXT_VARIATION_PASSWORD,
-                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD, InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)
-            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
-            else -> false
-        }
-        return node.isPassword || passwordInput || (Build.VERSION.SDK_INT >= 34 && node.isAccessibilityDataSensitive)
+    private fun windowType(type: Int) = when (type) {
+        AccessibilityWindowInfo.TYPE_APPLICATION -> "App"
+        AccessibilityWindowInfo.TYPE_INPUT_METHOD -> "Keyboard"
+        AccessibilityWindowInfo.TYPE_SYSTEM -> "System"
+        AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> "Divider"
+        else -> "Overlay"
     }
-
-    /**
-     * A window with a password field is withheld whole, because a parent may repeat a child's text. Large screens (a
-     * YouTube feed has well over a thousand views) used to be withheld too, which left phone control blind in them; now
-     * only the first [MAX_INSPECTED] views are inspected, and password fields beyond them are still skipped by [walk].
-     */
-    internal fun containsSensitiveContent(root: AccessibilityNodeInfo): Boolean {
-        val pending = ArrayDeque<AccessibilityNodeInfo>()
-        pending.add(root)
-        var visited = 0
-        while (pending.isNotEmpty() && visited < MAX_INSPECTED) {
-            val node = pending.removeLast()
-            visited++
-            if (sensitive(node)) return true
-            for (i in 0 until node.childCount) node.getChild(i)?.let(pending::add)
-        }
-        return false
-    }
-
-    private const val MAX_INSPECTED = 4000
 }

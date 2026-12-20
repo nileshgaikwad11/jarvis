@@ -16,15 +16,9 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
-    }
-
-    splits {
-        abi {
-            isEnable = true
-            reset()
-            include("arm64-v8a", "armeabi-v7a", "x86_64")
-            isUniversalApk = true
-        }
+        // sherpa-onnx ships large native libraries. Nearly every phone from the last
+        // several years is arm64; add "armeabi-v7a" (old 32-bit phones) or "x86_64" (emulator) if needed.
+        ndk { abiFilters += listOf("arm64-v8a") }
     }
 
     // Release signing comes from environment variables (set by the release workflow from repository
@@ -47,11 +41,6 @@ android {
             if (keystore != null) signingConfig = signingConfigs.getByName("release")
         }
     }
-    // Lists the app's languages so Android 13+ offers Jarvis under Settings > Apps > Language.
-    androidResources {
-        generateLocaleConfig = true
-    }
-
     buildFeatures {
         viewBinding = true
     }
@@ -83,7 +72,6 @@ android {
     }
     packaging {
         jniLibs {
-            excludes += "**/x86/*.so" // The speech AAR also contains 32-bit x86.
             useLegacyPackaging = true // compress native libraries: much smaller APK to sideload
         }
         resources {

@@ -10,7 +10,6 @@ object FastCommandRouter {
     private const val MAX_WORDS = 12
 
     private val MODE = Regex("""^(?:go |switch to |switch |use |set |turn on )?(offline|online|auto|automatic)(?: mode)?(?: on| karo| kar do| kar de| chalu karo)?$""")
-    private val LANG_VERBS = setOf("speak", "listen", "talk", "understand", "reply", "bolo", "suno", "samjho")
     private val LANG = Regex("""^(?:please )?(?:(?:speak|listen|talk|understand|reply|bolo|suno|samjho)(?: to me)?(?: in| me| mein)? )?(hindi|hinglish|english)(?: mode)?(?: me| mein| on| karo| kar do| suno| samjho| bolo)*$""")
 
     private val BACK = Regex("""^(?:go |press |navigate |take me )?back(?: button| karo| kar do| jao| chalo| ja)?$|^(?:peeche|piche|wapas|vapas)(?: jao| ja| chalo| karo| kar do)?$""")
@@ -47,10 +46,6 @@ object FastCommandRouter {
     private val DIAL_A = Regex("""^(?:call|dial|phone)\s+(\+?[\d\s]{6,18})(?: karo| kar do)?$""")
     private val DIAL_B = Regex("""^(\+?[\d\s]{6,18}) ko (?:call|phone|dial)(?: karo| kar do)?$""")
 
-    private val CALL_A = Regex("""^(?:make a call to|place a call to|give a call to|call|phone|ring|dial) (.+)$""")
-    private val CALL_B = Regex("""^(.+?) ko (?:call|phone|dial)(?: karo| kar do| lagao| laga do| kijiye| kar de)?$|^(.+?) ko (?:phone|call) (?:lagao|laga do|karo|kar do)$""")
-    private val NOT_A_NAME = setOf("me", "him", "her", "them", "us", "back", "again", "it", "someone", "somebody", "anyone", "a", "the", "number", "now", "later")
-
     private val PAGES = linkedMapOf(
         "wifi" to "wifi", "wi fi" to "wifi", "bluetooth" to "bluetooth", "battery" to "battery", "display" to "display",
         "brightness" to "display", "sound" to "sound", "location" to "location", "gps" to "location", "airplane" to "airplane",
@@ -61,15 +56,7 @@ object FastCommandRouter {
     private val TOGGLE_PAGES = setOf("wifi", "bluetooth", "airplane", "hotspot", "data", "location")
     private val TOGGLE_OK = setOf("turn", "switch", "on", "off", "enable", "disable", "the", "wifi", "wi", "fi", "bluetooth", "airplane", "flight", "mode", "hotspot", "mobile", "data", "location", "gps", "karo", "kar", "do", "chalu", "band", "shuru", "kholo")
 
-    private val RUNTIME_DOWNLOAD = Regex("""^(?:download|install|get|set up|setup) (?:the )?(?:offline|local|on device|ondevice) (?:model|ai|brain)$""")
-    private val RUNTIME_STATUS = Regex("""^(?:is )?(?:the )?(?:offline|local|on device|ondevice) (?:model|ai|brain) (?:status|running|ready|working)$|^(?:offline|local|on device|ondevice) (?:model|ai|brain) status$""")
-
     private val CAMERA = Regex("""^(?:open |launch |start )?(?:the )?camera(?: app)?(?: kholo| open karo| chalao| chalu karo)?$""")
-
-    private val YT_A = Regex("""^(?:open |launch |start )?youtube(?: app)? (?:and |then |aur )?(?:play|watch|chalao|bajao) (.+)$""")
-    private val YT_B = Regex("""^(?:play|watch) (.+?) (?:on|in|from) youtube$""")
-    private val YT_C = Regex("""^youtube (?:par|pe|me|mein) (.+?) (?:chalao|bajao|play karo|laga do|chala do|baja do|lagao|dikhao)$""")
-    private val YT_D = Regex("""^(.+?) youtube (?:par|pe|me|mein) (?:chalao|bajao|play karo|laga do|chala do|baja do|lagao)$|^(.+?) (?:chalao|bajao) youtube (?:par|pe|me|mein)$""")
 
     private val SEARCH_PREFIX_SITE = Regex("""^(youtube|google) (?:par|pe|me|mein|on|in) (?:search )?(.+?)(?: search karo| search kar do| dhundo| dhoondo)?$""")
     private val SEARCH_A = Regex("""^(?:search|google|look up|dhundo|dhoondo|khojo)(?: for)? (.+)$""")
@@ -84,33 +71,37 @@ object FastCommandRouter {
 
     private val OPEN_A = Regex("""^(?:open|launch|start|run|go to|switch to|kholo)(?: karo| up)?(?: the)? (.+?)(?: app| application| ko)?$""")
     private val OPEN_B = Regex("""^(.+?)(?: app| application)? (?:kholo|khol do|khol de|kholna|khol dena|chalao|chala do|chalu karo|chalu kar do|open karo|open kar do|launch karo|start karo|dikhao|dikha do)$""")
-    private val ON_SCREEN = setOf("first", "second", "third", "fourth", "fifth", "last", "next", "previous", "top",
-        "video", "videos", "result", "results", "link", "links", "song", "post", "message", "chat", "email", "article", "pehla", "pehli")
     private val OPEN_BLOCKED = setOf("it", "this", "that", "something", "anything", "a", "an", "one", "up")
 
     /** Returns the command if [raw] is a complete simple command, otherwise null. */
     fun parse(raw: String): FastCommand? {
         val t = Lexicon.clean(raw)
         if (t.isEmpty()) return null
-        GuideTopic.parse(t)?.let { return it }
         val words = t.split(' ')
         if (words.size > MAX_WORDS) return null
-        // Several actions in one request go to phone control as a whole. "Open YouTube and play X" is the one two-step
-        // request done directly.
-        when (MultiStep.count(raw)) {
-            1 -> Unit
-            2 -> return playYouTube(t)
-            else -> return null
-        }
-        return mode(t) ?: language(t, words) ?: runtime(t)
+        return mode(t) ?: language(t, words)
             ?: press(t) ?: screenshotOrLock(t) ?: scroll(words)
             ?: volume(t, words) ?: flashlight(words) ?: media(words)
-            ?: query(t) ?: timerOrAlarm(t, words) ?: dial(t) ?: callContact(t)
+            ?: query(t) ?: timerOrAlarm(t, words) ?: dial(t)
             ?: settingsPage(t, words) ?: camera(t)
-            ?: playYouTube(t)
             ?: open(t)
             ?: search(t)
             ?: typeText(raw) ?: tap(t)
+    }
+
+    /**
+     * How long (ms) the user must stay quiet before the command can be run without waiting for the full end-of-speech
+     * timeout, or null when the command could still be continuing (searches, numbers, typed text).
+     */
+    fun earlyAcceptDelayMs(raw: String): Long? = when (parse(raw)) {
+        null -> null
+        is FastCommand.OpenApp -> 800L
+        is FastCommand.Press, is FastCommand.Scroll, is FastCommand.Flashlight, is FastCommand.Media,
+        is FastCommand.Ask, is FastCommand.SetMode, is FastCommand.SetLanguage, is FastCommand.OpenSettings,
+        FastCommand.Screenshot, FastCommand.LockScreen, FastCommand.OpenCamera,
+        -> 600L
+        is FastCommand.Volume -> 600L
+        else -> null
     }
 
     private fun mode(t: String): FastCommand? {
@@ -121,19 +112,9 @@ object FastCommandRouter {
         return FastCommand.SetMode(if (m.groupValues[1].startsWith("auto")) AiMode.AUTO else AiMode.parse(m.groupValues[1]))
     }
 
-    private fun runtime(t: String): FastCommand? = when {
-        RUNTIME_DOWNLOAD.matches(t) -> FastCommand.RuntimeControl(RuntimeAction.DOWNLOAD)
-        RUNTIME_STATUS.matches(t) -> FastCommand.RuntimeControl(RuntimeAction.STATUS)
-        else -> null
-    }
-
     private fun language(t: String, words: List<String>): FastCommand? {
         val m = LANG.matchEntire(t) ?: return null
         if (words.size == 1) return null
-        // Only an explicit request switches: "hindi mode", "speak in english", "hindi mein bolo". A bare "hindi mein"
-        // heard inside other speech must not change how Jarvis listens.
-        val explicit = "mode" in words || words.first() in LANG_VERBS || words.drop(1).any { it in LANG_VERBS || it == "karo" }
-        if (!explicit) return null
         return FastCommand.SetLanguage(if (m.groupValues[1] == "english") "en" else "hi")
     }
 
@@ -257,15 +238,6 @@ object FastCommandRouter {
         return if (number.count { it.isDigit() } >= 6) FastCommand.Dial(number) else null
     }
 
-    private fun callContact(t: String): FastCommand? {
-        val m = CALL_A.matchEntire(t) ?: CALL_B.matchEntire(t) ?: return null
-        val name = m.groupValues.drop(1).firstOrNull { it.isNotEmpty() }?.trim().orEmpty()
-        val nw = name.split(' ')
-        if (name.isEmpty() || nw.size > 3 || nw.first() in NOT_A_NAME || nw.first() == "me") return null
-        if (name.any { it.isDigit() }) return null
-        return FastCommand.CallContact(name)
-    }
-
     private fun settingsPage(t: String, words: List<String>): FastCommand? {
         if (words.size > 6) return null
         val page = PAGES.entries.firstOrNull { (k, _) -> " $t ".contains(" $k ") || " $t ".contains(" ${k}s ") }?.value ?: return null
@@ -279,21 +251,12 @@ object FastCommandRouter {
 
     private fun camera(t: String): FastCommand? = if (CAMERA.matches(t)) FastCommand.OpenCamera else null
 
-    private fun playYouTube(t: String): FastCommand? {
-        val m = YT_A.matchEntire(t) ?: YT_B.matchEntire(t) ?: YT_C.matchEntire(t) ?: YT_D.matchEntire(t) ?: return null
-        val q = m.groupValues.drop(1).firstOrNull { it.isNotEmpty() }?.trim().orEmpty()
-        if (q.isEmpty() || q.split(' ').size > 8) return null
-        return FastCommand.PlayYouTube(q)
-    }
-
     private fun open(t: String): FastCommand? {
         val target = (OPEN_A.matchEntire(t) ?: OPEN_B.matchEntire(t))?.groupValues?.get(1)?.trim() ?: return null
         val tw = target.split(' ')
         if (target.isEmpty() || tw.size > 4 || target in OPEN_BLOCKED) return null
         if (tw.any { it.all(Char::isDigit) }) return null
         if (" and " in " $target " || " aur " in " $target ") return null
-        // "open the first video", "open that link": something on the screen, not an app.
-        if (tw.any { it in ON_SCREEN }) return null
         return FastCommand.OpenApp(target)
     }
 

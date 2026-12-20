@@ -8,6 +8,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import kotlin.math.tanh
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -65,6 +66,11 @@ class VoiceInput(private val context: Context, private val onWake: () -> Unit) {
     /** Bumped by every start() and stop(), so a microphone thread that is still winding down can never run beside a new one. */
     @Volatile private var generation = 0
 
+    /**
+     * Given the words heard so far, returns how long (ms) the user must stay quiet before the command counts as finished,
+     * or null to wait for the normal end-of-speech timeout. Lets "open YouTube" run without waiting a full second.
+     */
+    @Volatile var earlyAccept: ((String) -> Long?)? = null
 
     /** Called on the main thread when the microphone stopped working and is being reopened (problem is "failed" or "blocked"), or "ok" once it recovered. */
     @Volatile var onMicProblem: ((problem: String, attempts: Int) -> Unit)? = null
@@ -75,9 +81,6 @@ class VoiceInput(private val context: Context, private val onWake: () -> Unit) {
     /** Microphone loudness right now, 0..1, for the island's sound bars. */
     @Volatile var level = 0f
         private set
-
-    @Volatile var customWakePhrase = ""
-    private var capturedPhrase = ""
 
     @Volatile var wakeEnabled = true
 
@@ -102,10 +105,11 @@ class VoiceInput(private val context: Context, private val onWake: () -> Unit) {
     /** Jarvis's words to strip from the start of a command that began by talking over it. */
     private var echoToStrip: Set<String>? = null
 
-    // Automatic gain: a normal or quiet voice is lifted to the level the models handle well. See [MicGain].
+    // Automatic gain: quiet (far away) voices are lifted to a level the models handle well.
     @Volatile var autoGain = true
-    private val micGain = MicGain() // audio thread only
-    val gain get() = if (autoGain) micGain.gain else 1f
+    private var speechRms = TARGET_SPEECH_RMS
+    @Volatile var gain = 1f
+        private set
 
     // Command state, touched by the audio thread and main thread.
     private val lock = Any()
@@ -122,7 +126,7 @@ class VoiceInput(private val context: Context, private val onWake: () -> Unit) {
         private set
 
     // Background noise level, learned while waiting for the wake word, so "speech" adapts to the room.
-    private val noiseFloor get() = micGain.noiseFloor
+    @Volatile private var noiseFloor = 0.005f
     // Audio heard between the wake word and the command session starting, so no words are lost.
     private val afterWake = ArrayList<FloatArray>()
     private var capturing = false
@@ -143,9 +147,7 @@ class VoiceInput(private val context: Context, private val onWake: () -> Unit) {
      */
     fun listenWhileSpeaking(spoken: String, bargeIn: (stop: Boolean) -> Unit) {
         onBargeIn = bargeIn
-        val custom = customWakePhrase
-        speakingSaysName = (custom.isNotEmpty() && " ${words(spoken).joinToString(" ")} ".contains(" ${custom.lowercase()} ")) ||
-            words(spoken).any { it.length >= 4 && editDistance(it, "jarvis") <= 1 }
+        speakingSaysName = words(spoken).any { it.length >= 4 && editDistance(it, "jarvis") <= 1 }
         speakingSaysStop = soundsLikeStop(spoken)
         speakingWords = words(spoken).toSet()
         muted = false
@@ -205,9 +207,8 @@ class VoiceInput(private val context: Context, private val onWake: () -> Unit) {
                             enableEndpoint = true,
                             endpointConfig = EndpointConfig(
                                 rule1 = EndpointRule(false, 2.4f, 0f),
-                                // A pause of under two seconds is part of the sentence ("open YouTube ... and search for").
-                                rule2 = EndpointRule(true, END_OF_SPEECH_MS / 1000f, 0f),
-                                rule3 = EndpointRule(false, 0f, MAX_COMMAND_MS / 1000f),
+                                rule2 = EndpointRule(true, 1.2f, 0f),
+                                rule3 = EndpointRule(false, 0f, 20f),
                             ),
                         ),
                     )
@@ -258,46 +259,32 @@ class VoiceInput(private val context: Context, private val onWake: () -> Unit) {
         val asr = recognizer ?: run { onResult(null); return }
         synchronized(lock) {
             command?.stream?.release()
-            command = CommandSession(asr.createStream(""), silenceTimeoutMs, onResult, echoToStrip, capturedPhrase).apply {
+            command = CommandSession(asr.createStream(""), silenceTimeoutMs, onResult, echoToStrip).apply {
                 pending.addAll(afterWake) // replay what was said right after the wake word
             }
             afterWake.clear()
             capturing = false
             echoToStrip = null
-            capturedPhrase = ""
         }
         start()
     }
 
     fun cancelCommand() {
-        synchronized(lock) { command?.stream?.release(); command = null; capturing = false; afterWake.clear(); echoToStrip = null; capturedPhrase = "" }
+        synchronized(lock) { command?.stream?.release(); command = null; capturing = false; afterWake.clear(); echoToStrip = null }
     }
 
-    private class CommandSession(val stream: OnlineStream, val silenceTimeoutMs: Long, val onResult: (String?) -> Unit, val echo: Set<String>?, val wakePhrase: String) {
+    private class CommandSession(val stream: OnlineStream, val silenceTimeoutMs: Long, val onResult: (String?) -> Unit, val echo: Set<String>?) {
         val pending = ArrayList<FloatArray>()
         var text = ""
         var samples = 0L
         var lastChangeAt = 0L
     }
 
-    private enum class MicExit { STOPPED, NO_PERMISSION, FAILED, BLOCKED, RESTART }
+    private enum class MicExit { STOPPED, NO_PERMISSION, FAILED, BLOCKED }
 
     @Volatile private var micProblemReported = false
 
     private fun alive(gen: Int) = running && !released && generation == gen
-
-    /** True while the microphone is open in "voice call" mode (echo cancellation on). */
-    @Volatile private var openedWithEcho = false
-
-    /** Last time Jarvis was speaking; echo cancellation stays on a little after, so the end of a sentence is not heard as the user. */
-    @Volatile private var lastSpeakingAt = 0L
-
-    private fun wantsEchoCancellation(): Boolean {
-        if (!echoCancellation) return false
-        val now = SystemClock.elapsedRealtime()
-        if (speakingWords != null) lastSpeakingAt = now
-        return now - lastSpeakingAt < ECHO_HOLD_MS
-    }
 
     private fun isDigitalSilence(pcm: ShortArray, n: Int): Boolean {
         for (i in 0 until n) if (pcm[i].toInt() != 0) return false
@@ -318,7 +305,6 @@ class VoiceInput(private val context: Context, private val onWake: () -> Unit) {
             when (exit) {
                 MicExit.NO_PERMISSION -> { running = false; return }
                 MicExit.STOPPED -> return
-                MicExit.RESTART -> Unit // switching microphone mode on purpose: reopen at once, not a failure
                 MicExit.FAILED, MicExit.BLOCKED -> {
                     if (SystemClock.elapsedRealtime() - startedAt > 30_000) failures = 0 // it was healthy for a while
                     failures++
@@ -343,23 +329,17 @@ class VoiceInput(private val context: Context, private val onWake: () -> Unit) {
         }
         var record: AudioRecord? = null
         var wakeStream: OnlineStream? = null
-        var streamPhrase = ""
         var echoCanceller: AcousticEchoCanceler? = null
         try {
             val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             // The "voice call" source switches on the phone's echo cancellation, so Jarvis's own voice
             // is largely removed from what the microphone hears and the user can talk over it.
-            // Idle listening uses the plain recognition source: the "voice call" source runs the phone's call-quality noise
-            // suppression and gain control, which flattens quiet or distant speech and makes "Hey Jarvis" much harder to
-            // catch. The call source (with echo cancellation) is used only while Jarvis is talking, so the user can interrupt.
-            val withEcho = wantsEchoCancellation()
-            openedWithEcho = withEcho
-            val source = if (withEcho) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.VOICE_RECOGNITION
+            val source = if (echoCancellation) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.VOICE_RECOGNITION
             record = AudioRecord(
                 source, SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, SAMPLE_RATE / 5 * 2),
             )
-            if (withEcho) echoCanceller = runCatching {
+            if (echoCancellation) echoCanceller = runCatching {
                 if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(record.audioSessionId)?.apply { enabled = true } else null
             }.getOrNull()
             if (record.state != AudioRecord.STATE_INITIALIZED) return MicExit.FAILED
@@ -377,10 +357,7 @@ class VoiceInput(private val context: Context, private val onWake: () -> Unit) {
                 }
                 if (n == 0) continue
                 errorReads = 0
-                reads++
-                if (reads % 10 == 0 && record.recordingState != AudioRecord.RECORDSTATE_RECORDING) return MicExit.FAILED
-                // Checked every 0.3 s so the call-mode microphone is ready within a moment of Jarvis starting to speak.
-                if (reads % 3 == 0 && wantsEchoCancellation() != openedWithEcho) return MicExit.RESTART
+                if (++reads % 10 == 0 && record.recordingState != AudioRecord.RECORDSTATE_RECORDING) return MicExit.FAILED
                 if (reads == 10 && micProblemReported) {
                     micProblemReported = false
                     main.post { onMicProblem?.invoke("ok", 0) } // a second of real audio: the microphone is back
@@ -391,9 +368,8 @@ class VoiceInput(private val context: Context, private val onWake: () -> Unit) {
                 }
                 if (muted) { level = 0f; continue }
                 val samples = FloatArray(n) { pcm[it] / 32768f }
-                // The room's noise is learnt only while waiting for the wake word, not from a command or Jarvis's own voice.
-                val waiting = speakingWords == null && synchronized(lock) { command == null && !capturing }
-                val rawLevel = if (autoGain) micGain.process(samples, learn = waiting) else rms(samples)
+                val rawLevel = rms(samples)
+                applyGain(samples, rawLevel)
                 val level = rawLevel * gain
                 this.level = (level * 8).coerceAtMost(1f)
                 if (level > maxOf(MIN_SPEECH_LEVEL, noiseFloor * gain * 3)) speechSinceWake = true
@@ -416,29 +392,20 @@ class VoiceInput(private val context: Context, private val onWake: () -> Unit) {
                     continue
                 }
                 if (capturing) continue
+                if (speakingWords == null) noiseFloor = if (rawLevel < 0.05f) noiseFloor * 0.95f + rawLevel * 0.05f else noiseFloor
                 recent.addLast(samples)
                 while (recent.size > 15) recent.removeFirst()
                 if (checkBargeIn(samples)) continue
                 val kws = spotter
                 if (kws != null && wakeEnabled && !(speakingWords != null && speakingSaysName)) {
-                    val phrase = customWakePhrase
-                    if (phrase != streamPhrase) {
-                        wakeStream?.release()
-                        wakeStream = null
-                        streamPhrase = phrase
-                    }
-                    val stream = wakeStream ?: kws.createStream(
-                        if (phrase.isEmpty()) "" else WakePhrase.keyword(context, phrase)
-                    ).also { wakeStream = it }
+                    val stream = wakeStream ?: kws.createStream("").also { wakeStream = it }
                     stream.acceptWaveform(samples, SAMPLE_RATE)
                     while (kws.isReady(stream)) {
                         kws.decode(stream)
-                        val hit = kws.getResult(stream).keyword
-                        if (hit.isNotBlank()) {
+                        if (kws.getResult(stream).keyword.isNotBlank()) {
                             kws.reset(stream)
                             synchronized(lock) {
                                 afterWake.clear()
-                                capturedPhrase = if (hit == "CUSTOM") phrase else ""
                                 afterWake.addAll(recent) // includes "Jarvis" itself; clean() strips it from the text
                                 capturing = recognizer != null
                             }
@@ -529,25 +496,40 @@ class VoiceInput(private val context: Context, private val onWake: () -> Unit) {
         return false
     }
 
+    /** Lifts quiet speech (someone across the room) towards a steady level, without boosting room noise. */
+    private fun applyGain(x: FloatArray, raw: Float) {
+        if (!autoGain) return
+        // Learn how loud the user's voice is, but not from Jarvis's own voice while it speaks.
+        if (speakingWords == null) {
+            if (raw > noiseFloor * 4 && raw > 0.002f) speechRms = speechRms * 0.9f + raw * 0.1f // learn speech level
+            else speechRms += (TARGET_SPEECH_RMS - speechRms) * 0.002f                            // drift back when quiet
+        }
+        val wanted = (TARGET_SPEECH_RMS / speechRms.coerceAtLeast(1e-4f)).coerceIn(1f, MAX_GAIN)
+        val noiseCap = (MAX_NOISE_AFTER_GAIN / noiseFloor.coerceAtLeast(1e-5f)).coerceAtLeast(1f)
+        val target = minOf(wanted, noiseCap)
+        gain += (target - gain) * (if (target < gain) 0.5f else 0.08f) // turn down fast, up slowly
+        if (gain <= 1.01f) return
+        for (i in x.indices) x[i] = tanh(x[i] * gain) // soft limit: loud peaks never clip harshly
+    }
+
     private fun feedCommand(session: CommandSession, samples: FloatArray) {
         val asr = recognizer ?: return
         session.stream.acceptWaveform(samples, SAMPLE_RATE)
         while (asr.isReady(session.stream)) asr.decode(session.stream)
         session.samples += samples.size
-        val text = clean(stripEcho(asr.getResult(session.stream).text, session.echo), session.wakePhrase)
+        val text = clean(stripEcho(asr.getResult(session.stream).text, session.echo))
         if (text != session.text) {
             synchronized(lock) { session.text = text }
             session.lastChangeAt = session.samples
         }
         val ms = { s: Long -> s * 1000 / SAMPLE_RATE }
         val quietFor = ms(session.samples - session.lastChangeAt)
-        // "Open YouTube and ..." is not finished, however long the pause: the model's own end-of-speech is ignored then.
-        val continuing = endsMidSentence(text)
         val done = when {
             text.isEmpty() -> ms(session.samples) >= session.silenceTimeoutMs        // nobody spoke
+            asr.isEndpoint(session.stream) -> true                                   // model heard the end
+            quietFor >= END_OF_SPEECH_MS -> true                                     // words stopped changing
+            earlyAccept?.invoke(text)?.let { quietFor >= it } == true -> true        // a short, complete command
             ms(session.samples) >= MAX_COMMAND_MS -> true
-            !continuing && asr.isEndpoint(session.stream) -> true                    // model heard the end
-            quietFor >= silenceNeededMs(text) -> true                                // words stopped changing
             else -> false
         }
         if (!done) return
@@ -560,27 +542,13 @@ class VoiceInput(private val context: Context, private val onWake: () -> Unit) {
     companion object {
         private const val TAG = "VoiceInput"
         const val SAMPLE_RATE = 16000
-        /** Quiet needed after a sentence before it is acted on. Shorter pauses happen between the steps of one request. */
-        const val END_OF_SPEECH_MS = 2000L
-        /** Quiet needed when the words so far end mid-sentence ("... and", "... then", "search for"). */
-        const val CONTINUATION_MS = 3500L
-        /** Words after which a sentence is not finished. */
-        private val CONTINUES = setOf("and", "then", "also", "plus", "but", "after", "before", "so", "to", "for", "with",
-            "the", "a", "an", "of", "in", "on", "into", "aur", "phir", "fir", "uske", "baad", "ke")
-
-        /** True when [text] stops in the middle of a sentence, so more is coming. */
-        fun endsMidSentence(text: String): Boolean = words(text).lastOrNull() in CONTINUES
-
-        /**
-         * How long the user must have been quiet before [text] is complete: longer when it ends mid-sentence. Short
-         * commands get no shortcut: the recognizer writes a trailing "and" out late, so "turn on the flashlight ... and
-         * set a timer" looked complete and was cut off when they did (measured with the real speech model).
-         */
-        fun silenceNeededMs(text: String): Long = if (endsMidSentence(text)) CONTINUATION_MS else END_OF_SPEECH_MS
+        private const val END_OF_SPEECH_MS = 1300L
         private const val MAX_READ_ERRORS = 10
-        private const val ECHO_HOLD_MS = 1200L
         private const val SILENT_READS = 50          // 5 s of exact zeros = the microphone is blocked
         private const val MAX_BLOCKED_RESTARTS = 2   // after that, assume the phone really outputs digital silence
+        private const val TARGET_SPEECH_RMS = 0.06f
+        private const val MAX_GAIN = 8f
+        private const val MAX_NOISE_AFTER_GAIN = 0.012f
 
         /** Words that mean "be quiet" when said over Jarvis. */
         val STOP_WORDS = setOf("stop", "wait", "cancel", "quiet", "enough", "pause", "hold", "shush")
@@ -631,9 +599,12 @@ class VoiceInput(private val context: Context, private val onWake: () -> Unit) {
         }
         private const val MIN_SPEECH_LEVEL = 0.02f
 
-        private fun rms(x: FloatArray) = MicGain.rms(x)
-        /** The longest command: long enough for several steps said in one go. */
-        const val MAX_COMMAND_MS = 30_000L
+        private fun rms(x: FloatArray): Float {
+            var sum = 0.0
+            for (v in x) sum += v * v
+            return Math.sqrt(sum / x.size.coerceAtLeast(1)).toFloat()
+        }
+        private const val MAX_COMMAND_MS = 20_000L
 
         private val LEADING_YES = Regex("^(?i)yes[,.!?]*\\s+")
 
@@ -642,23 +613,15 @@ class VoiceInput(private val context: Context, private val onWake: () -> Unit) {
          * own "Yes?" prompt. The recogniser spells the wake word inconsistently ("Jarvis", "Arvis",
          * "Page Arvis"), so any of the first three words within one letter of "jarvis" counts.
          */
-        fun clean(raw: String, wakePhrase: String = ""): String {
+        fun clean(raw: String): String {
             val words = raw.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
             var cut = 0
-            if (wakePhrase.isNotEmpty()) {
-                // The pre-roll can start partway through a long wake phrase.
-                val phrase = words(wakePhrase)
-                val heard = words.map(::letters)
-                cut = (minOf(phrase.size, heard.size) downTo 1)
-                    .firstOrNull { heard.take(it) == phrase.takeLast(it) } ?: 0
-            } else {
-                for (i in 0 until minOf(3, words.size)) {
-                    val one = letters(words[i])
-                    val two = if (i + 1 < words.size) one + letters(words[i + 1]) else ""
-                    when {
-                        one.length >= 4 && editDistance(one, "jarvis") <= 1 -> { cut = i + 1; break }
-                        two.length >= 5 && editDistance(two, "jarvis") <= 1 -> { cut = i + 2; break } // "jar vis"
-                    }
+            for (i in 0 until minOf(3, words.size)) {
+                val one = letters(words[i])
+                val two = if (i + 1 < words.size) one + letters(words[i + 1]) else ""
+                when {
+                    one.length >= 4 && editDistance(one, "jarvis") <= 1 -> { cut = i + 1; break }
+                    two.length >= 5 && editDistance(two, "jarvis") <= 1 -> { cut = i + 2; break } // "jar vis"
                 }
             }
             val rest = words.drop(cut).joinToString(" ").trimStart(',', '.', '!', '?', ' ')

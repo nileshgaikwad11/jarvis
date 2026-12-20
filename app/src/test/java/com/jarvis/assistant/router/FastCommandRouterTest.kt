@@ -105,7 +105,8 @@ class FastCommandRouterTest {
     @Test fun dialOnlyWithRealNumbers() {
         assertEquals(FastCommand.Dial("9876543210"), p("call 9876543210"))
         assertEquals(FastCommand.Dial("9876543210"), p("9876543210 ko call karo"))
-        assertNull(p("call 98765")) // too short to be a number, and a name cannot contain digits
+        assertNull(p("call mom"))
+        assertNull(p("call 98765"))
     }
 
     @Test fun settingsPages() {
@@ -150,42 +151,7 @@ class FastCommandRouterTest {
         assertEquals(FastCommand.SetLanguage("hi"), p("hindi mode"))
         assertEquals(FastCommand.SetLanguage("hi"), p("listen in hindi"))
         assertEquals(FastCommand.SetLanguage("en"), p("english mode"))
-        assertEquals(FastCommand.SetLanguage("en"), p("speak in english"))
-        assertEquals(FastCommand.SetLanguage("hi"), p("hindi mein bolo"))
-        // Only an explicit request switches the language.
-        assertNull(p("hindi mein"))
-        assertNull(p("english me"))
         assertNull(p("hindi"))
-    }
-
-    @Test fun playingOnYouTube() {
-        assertEquals(FastCommand.PlayYouTube("despacito"), p("open YouTube and play Despacito"))
-        assertEquals(FastCommand.PlayYouTube("lofi music"), p("play lofi music on youtube"))
-        assertEquals(FastCommand.PlayYouTube("arijit singh songs"), p("youtube par arijit singh songs chalao"))
-        assertEquals(FastCommand.PlayYouTube("kesariya"), p("kesariya youtube par bajao"))
-        assertEquals(FastCommand.WebSearch("cats", "youtube"), p("search cats on youtube"))
-        assertEquals(FastCommand.OpenApp("youtube"), p("open youtube"))
-        assertNull(p("open youtube and play the first video that you see in the list of recommended items"))
-    }
-
-    @Test fun callingByName() {
-        assertEquals(FastCommand.CallContact("mom"), p("call mom"))
-        assertEquals(FastCommand.CallContact("rahul sharma"), p("Hey Jarvis, call Rahul Sharma"))
-        assertEquals(FastCommand.CallContact("rahul"), p("rahul ko call karo"))
-        assertEquals(FastCommand.CallContact("mummy"), p("mummy ko phone lagao"))
-        assertEquals(FastCommand.CallContact("प्रिया"), p("प्रिया को कॉल करो"))
-        assertEquals(FastCommand.Dial("9876543210"), p("call 9876543210"))
-        assertNull(p("call me a taxi"))
-        assertNull(p("call back"))
-        assertNull(p("call"))
-    }
-
-    @Test fun runtimeCommands() {
-        assertEquals(FastCommand.RuntimeControl(RuntimeAction.DOWNLOAD), p("download the offline model"))
-        assertEquals(FastCommand.RuntimeControl(RuntimeAction.DOWNLOAD), p("set up the on-device model"))
-        assertEquals(FastCommand.RuntimeControl(RuntimeAction.STATUS), p("is the local model running"))
-        assertEquals(FastCommand.RuntimeControl(RuntimeAction.STATUS), p("offline model status"))
-        assertNull(p("download a movie"))
     }
 
     @Test fun conversationIsNotACommand() {
@@ -202,4 +168,12 @@ class FastCommandRouterTest {
         assertEquals(FastCommand.OpenApp("door"), p("open the door"))
     }
 
+    @Test fun earlyAcceptOnlyForClosedCommands() {
+        assertEquals(800L, FastCommandRouter.earlyAcceptDelayMs("open youtube"))
+        assertEquals(600L, FastCommandRouter.earlyAcceptDelayMs("scroll down"))
+        assertEquals(600L, FastCommandRouter.earlyAcceptDelayMs("go back"))
+        assertNull(FastCommandRouter.earlyAcceptDelayMs("search for pizza"))
+        assertNull(FastCommandRouter.earlyAcceptDelayMs("set an alarm for 7"))
+        assertNull(FastCommandRouter.earlyAcceptDelayMs("open"))
+    }
 }

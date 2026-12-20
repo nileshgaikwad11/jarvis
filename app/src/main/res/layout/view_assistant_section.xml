@@ -10,7 +10,7 @@
         style="@style/Jarvis.Section"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="@string/section_assistant"
+        android:text="Assistant"
         tools:ignore="HardcodedText" />
 
     <com.google.android.material.card.MaterialCardView
@@ -26,7 +26,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="@string/which_ai"
+                android:text="Which AI answers"
                 android:textColor="@color/text"
                 tools:ignore="HardcodedText" />
 
@@ -48,7 +48,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="14dp"
-                android:text="@string/voice_command_language"
+                android:text="Voice command language"
                 android:textColor="@color/text"
                 tools:ignore="HardcodedText" />
 
@@ -71,7 +71,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
-                android:text="@string/confirm_sensitive"
+                android:text="Ask before calls and messages"
                 android:textColor="@color/text"
                 tools:ignore="HardcodedText" />
 
@@ -79,7 +79,7 @@
                 android:id="@+id/shareMemorySwitch"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/share_memory_cloud"
+                android:text="Let cloud AI see my memories"
                 android:textColor="@color/text"
                 tools:ignore="HardcodedText" />
 
@@ -87,7 +87,7 @@
                 android:id="@+id/autoStartSwitch"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/autostart_local_model"
+                android:text="Start the on-phone model automatically"
                 android:textColor="@color/text"
                 tools:ignore="HardcodedText" />
 
@@ -99,66 +99,13 @@
                 android:textColor="@color/text_dim"
                 android:textSize="12sp" />
 
-            <com.google.android.material.materialswitch.MaterialSwitch
-                android:id="@+id/rememberTasksSwitch"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/remember_tasks"
-                android:textColor="@color/text"
-                tools:ignore="HardcodedText" />
-
-            <com.google.android.material.materialswitch.MaterialSwitch
-                android:id="@+id/embeddedSwitch"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:text="@string/use_embedded_model"
-                android:textColor="@color/text"
-                tools:ignore="HardcodedText" />
-
-            <com.google.android.material.materialswitch.MaterialSwitch
-                android:id="@+id/mobileDownloadSwitch"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/allow_mobile_data_download"
-                android:textColor="@color/text"
-                tools:ignore="HardcodedText" />
-
-            <TextView
-                android:id="@+id/runtimeStatus"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:textColor="@color/text_dim"
-                android:textSize="12sp" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/runtimeButton"
-                style="@style/Widget.Material3.Button.TonalButton"
-                android:layout_width="match_parent"
-                android:layout_height="52dp"
-                android:layout_marginTop="10dp"
-                android:text="@string/download_embedded_model"
-                app:cornerRadius="12dp"
-                tools:ignore="HardcodedText" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/permissionsButton"
-                style="@style/Widget.Material3.Button.TonalButton"
-                android:layout_width="match_parent"
-                android:layout_height="52dp"
-                android:layout_marginTop="10dp"
-                android:text="@string/allow_contacts"
-                app:cornerRadius="12dp"
-                tools:ignore="HardcodedText" />
-
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/memoriesButton"
                 style="@style/Widget.Material3.Button.TonalButton"
                 android:layout_width="match_parent"
                 android:layout_height="52dp"
                 android:layout_marginTop="10dp"
-                android:text="@string/memories"
+                android:text="Memories"
                 app:cornerRadius="12dp"
                 tools:ignore="HardcodedText" />
         </LinearLayout>

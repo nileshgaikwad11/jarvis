@@ -6,17 +6,17 @@ import android.database.Cursor
 import android.database.SQLException
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
-import androidx.core.database.sqlite.transaction
 import com.jarvis.assistant.router.AppMatcher
 
 /**
- * Private SQLite storage for taught app names, notes and task history. Replay steps are read by the history
- * screen. Only eligible task titles can enter a model prompt. Call database methods from a worker thread.
+ * Jarvis's persistent memory, kept in a private SQLite file on the phone: app names the user taught it, and notes the
+ * user explicitly asked it to remember. Nothing is stored unless the user said so, and nothing leaves the phone from
+ * here. Call these methods from a worker thread, not the main thread.
  */
 class MemoryStore private constructor(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
 
-    enum class Kind { ALIAS, FACT, TASK }
+    enum class Kind { ALIAS, FACT }
 
     /** One row as shown in the Memories screen. */
     data class Item(val kind: Kind, val id: Long, val title: String, val detail: String)
@@ -32,8 +32,6 @@ class MemoryStore private constructor(context: Context) :
             "CREATE TABLE fact(id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, style INTEGER NOT NULL DEFAULT 0, " +
                 "updated INTEGER NOT NULL)",
         )
-        createTaskTable(db)
-        addReplaySchema(db)
         try {
             db.execSQL("CREATE VIRTUAL TABLE fact_fts USING fts4(text)")
         } catch (_: SQLException) {
@@ -41,32 +39,9 @@ class MemoryStore private constructor(context: Context) :
         }
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        if (oldVersion < 2) createTaskTable(db)
-        if (oldVersion < 3) addReplaySchema(db)
-    }
-
-    private fun createTaskTable(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE IF NOT EXISTS task(id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, ok INTEGER NOT NULL, updated INTEGER NOT NULL)")
-    }
-
-    private fun addReplaySchema(db: SQLiteDatabase) {
-        // Older entries have only their command and outcome. Keep them available in history.
-        db.execSQL("ALTER TABLE task ADD COLUMN state TEXT")
-        db.execSQL("ALTER TABLE task ADD COLUMN for_context INTEGER NOT NULL DEFAULT 1")
-        db.execSQL("CREATE TABLE task_step(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES task(id) ON DELETE CASCADE, label TEXT NOT NULL)")
-        db.execSQL("CREATE INDEX task_step_order ON task_step(task_id, id)")
-    }
-
-    override fun onConfigure(db: SQLiteDatabase) {
-        db.setForeignKeyConstraintsEnabled(true)
-    }
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
 
     override fun onOpen(db: SQLiteDatabase) {
-        db.transaction {
-            execSQL("INSERT INTO task_step(task_id,label) SELECT id,'Interrupted' FROM task WHERE state = 'Running'")
-            execSQL("UPDATE task SET state = 'Interrupted' WHERE state = 'Running'")
-        }
         ftsReady = db.rawQuery("SELECT name FROM sqlite_master WHERE name = 'fact_fts'", null).use { it.moveToFirst() }
     }
 
@@ -86,36 +61,12 @@ class MemoryStore private constructor(context: Context) :
         writableDatabase.insertWithOnConflict("alias", null, v, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    /** Teaches that [phrase] (as the recognizer hears it) means [meaning]. Stored as an alias whose target starts with "text:". */
-    fun addPhraseCorrection(phrase: String, meaning: String) {
-        val key = AppMatcher.cleanQuery(phrase)
-        if (key.isEmpty() || meaning.isBlank()) return
-        val v = ContentValues().apply {
-            put("phrase", key)
-            put("target", "text:" + meaning.trim().take(60))
-            put("label", meaning.trim().take(60))
-            put("hits", 0)
-            put("updated", System.currentTimeMillis())
-        }
-        writableDatabase.insertWithOnConflict("alias", null, v, SQLiteDatabase.CONFLICT_REPLACE)
-    }
-
-    /** All taught phrase corrections: what the recognizer hears -> what the user means. */
-    fun phraseCorrections(): Map<String, String> {
-        val out = LinkedHashMap<String, String>()
-        readableDatabase.rawQuery("SELECT phrase, target FROM alias WHERE target LIKE 'text:%'", null).use {
-            while (it.moveToNext()) out[it.getString(0)] = it.getString(1).removePrefix("text:")
-        }
-        return out
-    }
-
     /** Package name taught for [phrase], or null. Counts a use. */
     fun appAlias(phrase: String): String? {
         val db = writableDatabase
         val target = db.rawQuery("SELECT target FROM alias WHERE phrase = ?", arrayOf(phrase)).use {
             if (it.moveToFirst()) it.getString(0) else null
         } ?: return null
-        if (target.startsWith("text:")) return null // a phrase correction, not an app
         db.execSQL("UPDATE alias SET hits = hits + 1 WHERE phrase = ?", arrayOf(phrase))
         return target
     }
@@ -185,85 +136,8 @@ class MemoryStore private constructor(context: Context) :
      */
     fun promptContext(task: String, toLocal: Boolean, shareWithCloud: Boolean): String {
         val style = styleFacts()
-        val shareable = toLocal || shareWithCloud
-        val relevant = if (shareable) search(task) else emptyList()
-        val tasks = if (shareable) relatedTasks(task) else emptyList()
-        return MemoryPrompt.build(style, relevant, tasks)
-    }
-
-    // ---- Tasks that were done ----
-
-    /** Remembers that a task was done (a short, cleaned line). Only the most recent [MAX_TASKS] are kept. */
-    fun addTask(text: String, ok: Boolean) {
-        if (MemoryPrompt.sanitize(text, 80).length >= 3) insertTask(text, ok, state = null, forContext = true)
-    }
-
-    fun startTask(text: String, forContext: Boolean): Long? =
-        insertTask(text, ok = false, state = "Running", forContext = forContext)
-
-    private fun insertTask(text: String, ok: Boolean, state: String?, forContext: Boolean): Long? {
-        val clean = MemoryPrompt.sanitize(text, 80)
-        if (clean.isEmpty() || SensitiveFilter.isSensitive(text) || SensitiveFilter.isSensitive(clean)) return null
-        val values = ContentValues().apply {
-            put("text", clean)
-            put("ok", ok)
-            put("updated", System.currentTimeMillis())
-            put("state", state)
-            put("for_context", forContext)
-        }
-        return writableDatabase.transaction {
-            val id = insertOrThrow("task", null, values)
-            if (state == "Running") appendStep(id, "Received the command.")
-            execSQL("DELETE FROM task WHERE id NOT IN (SELECT id FROM task ORDER BY id DESC LIMIT $MAX_TASKS)")
-            id
-        }
-    }
-
-    fun appendStep(id: Long, label: String) {
-        val clean = MemoryPrompt.sanitize(label, 160)
-        if (clean.isBlank() || SensitiveFilter.isSensitive(label)) return
-        // A user can delete an entry while its task is still running.
-        writableDatabase.execSQL("INSERT INTO task_step(task_id, label) SELECT id, ? FROM task WHERE id = ? AND state = 'Running'", arrayOf(clean, id))
-    }
-
-    fun finishTask(id: Long, state: String) {
-        writableDatabase.transaction {
-            appendStep(id, state)
-            execSQL("UPDATE task SET state = ?, ok = ? WHERE id = ? AND state = 'Running'",
-                arrayOf(state, if (state == "Completed") 1 else 0, id))
-        }
-    }
-
-    fun steps(id: Long): List<String> = readableDatabase.rawQuery(
-        "SELECT label FROM task_step WHERE task_id = ? ORDER BY id", arrayOf(id.toString())
-    ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getString(0)) } }
-
-    fun history(limit: Int = MAX_TASKS): List<Item> = readableDatabase.rawQuery(
-        "SELECT id, text, COALESCE(state, CASE ok WHEN 1 THEN 'Completed' ELSE 'Failed' END), updated FROM task ORDER BY id DESC LIMIT ?",
-        arrayOf(limit.toString())
-    ).use { cursor ->
-        val date = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
-        buildList {
-            while (cursor.moveToNext()) {
-                val whenStarted = date.format(java.util.Date(cursor.getLong(3)))
-                add(Item(Kind.TASK, cursor.getLong(0), cursor.getString(1), "${cursor.getString(2)} · $whenStarted"))
-            }
-        }
-    }
-
-    fun clearHistory() { writableDatabase.delete("task", null, null) }
-
-    /** Earlier tasks that share words with [query], newest first. */
-    fun relatedTasks(query: String, limit: Int = 3): List<String> {
-        val terms = MemoryPrompt.searchTerms(query)
-        if (terms.isEmpty()) return emptyList()
-        val where = terms.joinToString(" OR ") { "lower(text) LIKE ?" }
-        val args = terms.map { "%$it%" } + limit.toString()
-        return readableDatabase.rawQuery("SELECT text, ok FROM task WHERE for_context = 1 AND (state IS NULL OR state IN ('Completed','Failed')) AND ($where) ORDER BY id DESC LIMIT ?", args.toTypedArray()).use {
-            val l = ArrayList<String>()
-            while (it.moveToNext()) l += it.getString(0) + if (it.getInt(1) == 1) "" else " (did not work)"
-            l
-        }
+        val relevant = if (toLocal || shareWithCloud) search(task) else emptyList()
+        return MemoryPrompt.build(style, relevant)
     }
 
     // ---- Viewing, editing, deleting ----
@@ -277,7 +151,6 @@ class MemoryStore private constructor(context: Context) :
         db.rawQuery("SELECT id, text, style FROM fact ORDER BY updated DESC", null).use {
             while (it.moveToNext()) items += Item(Kind.FACT, it.getLong(0), it.getString(1), if (it.getInt(2) == 1) "How to answer" else "Note")
         }
-        items += history(30)
         return items
     }
 
@@ -285,7 +158,6 @@ class MemoryStore private constructor(context: Context) :
         val db = writableDatabase
         when (kind) {
             Kind.ALIAS -> db.delete("alias", "id = ?", arrayOf(id.toString()))
-            Kind.TASK -> db.delete("task", "id = ?", arrayOf(id.toString()))
             Kind.FACT -> {
                 db.delete("fact", "id = ?", arrayOf(id.toString()))
                 ftsDelete(db, id)
@@ -296,33 +168,16 @@ class MemoryStore private constructor(context: Context) :
     /** Deletes notes that mention [what] and app names that match it. Returns how many were removed. */
     fun forget(what: String): Int {
         val w = what.trim().lowercase()
-        if (w.isEmpty()) return 0
-
+        if (w.length < 3) return 0
         val db = writableDatabase
         var removed = 0
-
-        // App aliases can be short (for example, "yt"), so remove exact
-        // alias/label matches before applying the minimum length for facts.
-        val phrase = AppMatcher.cleanQuery(what)
-        removed += db.delete(
-            "alias",
-            "phrase = ? OR lower(label) = ?",
-            arrayOf(phrase, w),
-        )
-
-        // Avoid deleting unrelated facts from very short search terms.
-        if (w.length < 3) return removed
-
-        val ids = db.rawQuery(
-            "SELECT id FROM fact WHERE lower(text) LIKE ?",
-            arrayOf("%$w%"),
-        ).use {
+        val ids = db.rawQuery("SELECT id FROM fact WHERE lower(text) LIKE ?", arrayOf("%$w%")).use {
             val l = ArrayList<Long>()
             while (it.moveToNext()) l += it.getLong(0)
             l
         }
-
         ids.forEach { delete(Kind.FACT, it); removed++ }
+        removed += db.delete("alias", "phrase = ? OR lower(label) = ?", arrayOf(AppMatcher.cleanQuery(w), w))
         return removed
     }
 
@@ -330,7 +185,6 @@ class MemoryStore private constructor(context: Context) :
         val db = writableDatabase
         db.delete("alias", null, null)
         db.delete("fact", null, null)
-        db.delete("task", null, null)
         if (ftsReady) runCatching { db.execSQL("DELETE FROM fact_fts") }
     }
 
@@ -371,9 +225,8 @@ class MemoryStore private constructor(context: Context) :
 
     companion object {
         private const val DB_NAME = "jarvis_memory.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 1
         const val MAX_FACTS = 300
-        const val MAX_TASKS = 100
 
         @Volatile private var instance: MemoryStore? = null
 

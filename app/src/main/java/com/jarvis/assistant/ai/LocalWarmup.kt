@@ -2,11 +2,12 @@ package com.jarvis.assistant.ai
 
 import android.os.SystemClock
 import android.util.Log
-import okhttp3.Request
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.RequestBody.Companion.toRequestBody
+import com.jarvis.assistant.agent.OpenAiCompatibleSession
+import com.jarvis.assistant.agent.ToolSpec
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -22,29 +23,53 @@ object LocalWarmup {
 
     @Volatile private var lastAt = -MIN_GAP_MS
 
-    fun warmAsync(runtime: com.jarvis.assistant.runtime.EmbeddedRuntime, model: String, system: String) {
+    fun warmAsync(baseUrl: String, model: String, system: String, tools: List<ToolSpec>) {
         val now = SystemClock.elapsedRealtime()
         if (now - lastAt < MIN_GAP_MS) return
         if (!inFlight.compareAndSet(false, true)) return
         lastAt = now
         Thread({
             try {
-                if (runtime.health() == ServerHealth.State.OK) {
-                    val body = JSONObject().put("model", model).put("max_tokens", 1)
-                        .put("messages", JSONArray()
-                            .put(JSONObject().put("role", "system").put("content", system))
-                            .put(JSONObject().put("role", "user").put("content", "Hi")))
-                    val request = Request.Builder().url(runtime.baseUrl() + "/chat/completions")
-                        .header("Authorization", "Bearer ${runtime.apiKey()}")
-                        .post(body.toString().toRequestBody("application/json".toMediaType())).build()
-                    runtime.client.newCall(request).execute().close()
-                }
-            } catch (e: java.io.IOException) {
-                Log.i("JarvisTiming", "Warm-up unavailable")
+                warm(baseUrl, model, system, tools)
             } finally {
                 inFlight.set(false)
             }
         }, "jarvis-warmup").apply { isDaemon = true }.start()
     }
 
+    private fun warm(baseUrl: String, model: String, system: String, tools: List<ToolSpec>) {
+        val origin = Endpoints.origin(baseUrl) ?: return
+        if (ServerHealth.check(origin, 400) != ServerHealth.State.OK) return
+        val started = SystemClock.elapsedRealtime()
+        var conn: HttpURLConnection? = null
+        try {
+            val body = JSONObject()
+                .put("model", model)
+                .put("max_tokens", 1)
+                .put("temperature", 0)
+                .put("cache_prompt", true)
+                .put(
+                    "messages",
+                    JSONArray()
+                        .put(JSONObject().put("role", "system").put("content", system))
+                        .put(JSONObject().put("role", "user").put("content", "Hi")),
+                )
+            if (tools.isNotEmpty()) body.put("tools", OpenAiCompatibleSession.toolsJson(tools))
+            val c = URL(baseUrl.trimEnd('/') + "/chat/completions").openConnection() as HttpURLConnection
+            conn = c
+            c.connectTimeout = 2000
+            c.readTimeout = 120_000
+            c.requestMethod = "POST"
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json")
+            c.outputStream.use { it.write(body.toString().toByteArray()) }
+            val code = c.responseCode
+            c.inputStream.use { it.readBytes() }
+            Log.i("JarvisTiming", "warmup code=$code total=${SystemClock.elapsedRealtime() - started}ms")
+        } catch (e: Exception) {
+            Log.i("JarvisTiming", "warmup skipped: ${e.javaClass.simpleName}")
+        } finally {
+            conn?.disconnect()
+        }
+    }
 }

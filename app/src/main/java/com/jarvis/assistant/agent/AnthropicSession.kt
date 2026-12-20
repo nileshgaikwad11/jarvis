@@ -2,8 +2,7 @@ package com.jarvis.assistant.agent
 
 import android.util.Base64
 import com.anthropic.client.AnthropicClient
-import com.anthropic.client.AnthropicClientImpl
-import com.anthropic.core.ClientOptions
+import com.anthropic.client.okhttp.AnthropicOkHttpClient
 import com.anthropic.core.JsonValue
 import com.anthropic.models.messages.Base64ImageSource
 import com.anthropic.models.messages.CacheControlEphemeral
@@ -21,17 +20,16 @@ import org.json.JSONObject
 import kotlin.jvm.optionals.getOrNull
 
 /** Claude via the official Anthropic Java SDK. History is append-only so thinking blocks replay intact. */
-internal class AnthropicSession(
+class AnthropicSession(
     private val config: ProviderConfig,
     private val system: String,
     toolSpecs: List<ToolSpec>,
-    private val transport: AnthropicTransport = AnthropicTransport(config.apiKey),
 ) : ChatSession {
 
-    private val client: AnthropicClient = AnthropicClientImpl(ClientOptions.builder()
-        .baseUrl(AnthropicTransport.ORIGIN).httpClient(transport).build())
-
-    override fun cancel() = transport.close()
+    private val client: AnthropicClient = AnthropicOkHttpClient.builder()
+        .apiKey(config.apiKey)
+        .apply { if (config.baseUrl.isNotBlank()) baseUrl(config.baseUrl.trimEnd('/')) }
+        .build()
 
     private val tools: List<Tool> = toolSpecs.map { spec ->
         val props = spec.parameters.optJSONObject("properties") ?: JSONObject()
@@ -56,7 +54,7 @@ internal class AnthropicSession(
 
     override fun seedHistory(exchanges: List<Pair<String, String>>) {
         if (history.isNotEmpty()) return
-        exchanges.takeLast(6).forEach { (user, assistant) ->
+        exchanges.takeLast(3).forEach { (user, assistant) ->
             history += MessageParam.builder()
                 .role(MessageParam.Role.USER)
                 .content(user)

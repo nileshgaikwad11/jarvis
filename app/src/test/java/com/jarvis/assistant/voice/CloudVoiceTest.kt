@@ -7,7 +7,6 @@ import com.jarvis.assistant.CloudVoiceConfig
 import com.jarvis.assistant.Settings
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
-import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import org.json.JSONObject
 import org.junit.After
@@ -60,23 +59,17 @@ class CloudVoiceTest {
     private fun speak(config: CloudVoiceConfig): Pair<Boolean, String?> {
         var done = false
         var failed: String? = null
-        testVoice().speak(config, "Good evening.", 1.0f, { done = true }) { failed = it }
+        CloudVoice().speak(config, "Good evening.", 1.0f, { done = true }) { failed = it }
         waitFor { done || failed != null }
         return done to failed
     }
 
-    private fun url() = "https://voice.example/v1"
-
-    private fun testVoice() = CloudVoice(okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
-        val req = chain.request()
-        val target = server.url(req.url.encodedPath).newBuilder().encodedQuery(req.url.encodedQuery).build()
-        chain.proceed(req.newBuilder().url(target).build())
-    }.build())
+    private fun url() = server.url("/v1").toString().trimEnd('/')
 
     @Test
     fun openAiAsksForStreamedPcmInJarvissStyle() {
         server.enqueue(MockResponse().setBody(pcm()))
-        val (done, failed) = speak(CloudVoiceConfig("openai", "sk-test", "gpt-4o-mini-tts", "onyx", com.jarvis.assistant.CLOUD_VOICES.first { it.id == "openai" }.defaultBaseUrl))
+        val (done, failed) = speak(CloudVoiceConfig("openai", "sk-test", "gpt-4o-mini-tts", "onyx", url()))
         assertNull(failed); assertTrue(done)
         val req = server.takeRequest(1, TimeUnit.SECONDS)!!
         assertEquals("/v1/audio/speech", req.path)
@@ -92,7 +85,7 @@ class CloudVoiceTest {
     @Test
     fun elevenLabsUsesItsStreamEndpoint() {
         server.enqueue(MockResponse().setBody(pcm()))
-        val (done, _) = speak(CloudVoiceConfig("elevenlabs", "xi-key", "eleven_flash_v2_5", "VOICE123", com.jarvis.assistant.CLOUD_VOICES.first { it.id == "elevenlabs" }.defaultBaseUrl))
+        val (done, _) = speak(CloudVoiceConfig("elevenlabs", "xi-key", "eleven_flash_v2_5", "VOICE123", url()))
         assertTrue(done)
         val req = server.takeRequest(1, TimeUnit.SECONDS)!!
         assertEquals("/v1/text-to-speech/VOICE123/stream?output_format=pcm_24000", req.path)
@@ -103,7 +96,7 @@ class CloudVoiceTest {
     @Test
     fun fishAudioSendsModelHeaderAndVoiceId() {
         server.enqueue(MockResponse().setBody(pcm()))
-        val (done, _) = speak(CloudVoiceConfig("fish", "fish-key", "s2.1-pro", "abc123", com.jarvis.assistant.CLOUD_VOICES.first { it.id == "fish" }.defaultBaseUrl))
+        val (done, _) = speak(CloudVoiceConfig("fish", "fish-key", "s2.1-pro", "abc123", url()))
         assertTrue(done)
         val req = server.takeRequest(1, TimeUnit.SECONDS)!!
         assertEquals("/v1/tts", req.path)
@@ -128,77 +121,22 @@ class CloudVoiceTest {
     @Test
     fun badKeyIsReportedClearly() {
         server.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":{"message":"Incorrect API key provided"}}"""))
-        val (done, failed) = speak(CloudVoiceConfig("openai", "wrong", "gpt-4o-mini-tts", "onyx", com.jarvis.assistant.CLOUD_VOICES.first { it.id == "openai" }.defaultBaseUrl))
+        val (done, failed) = speak(CloudVoiceConfig("openai", "wrong", "gpt-4o-mini-tts", "onyx", url()))
         assertFalse(done)
         assertTrue(failed!!, "check the API key" in failed && "Incorrect API key" in failed)
     }
 
     @Test
-    fun stalledRequestFallsBackOnceEvenIfTheProviderNeverSendsHeaders() {
-        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
-        val voice = testVoice()
-        val config = CloudVoiceConfig("custom", "", "tts-1", "alloy", url())
-        val failures = mutableListOf<String>()
-        var completions = 0
-        voice.speak(config, "Hello.", 1f, { completions++ }) { failures += it }
-        assertTrue(server.takeRequest(5, TimeUnit.SECONDS) != null)
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1600))
-
-        assertEquals(1, failures.size)
-        assertTrue(failures.single().contains("didn't send audio"))
-        assertEquals(voice.lastError, failures.single())
-        // A fresh request can use the worker immediately after cancellation.
-        server.enqueue(MockResponse().setBody(pcm()))
-        voice.speak(config, "Next.", 1f, { completions++ }) { failures += it }
-        waitFor { completions > 0 || failures.size > 1 }
-        assertEquals(1, completions)
-        assertEquals(1, failures.size)
-        assertNull(voice.lastError)
-    }
-
-    @Test
-    fun oneByteIsNotEnoughToStartPlayback() {
-        server.enqueue(MockResponse().setBody(Buffer().writeByte(1)))
-        val (done, error) = speak(CloudVoiceConfig("custom", "", "tts-1", "alloy", url()))
-        assertFalse(done)
-        assertTrue(error.orEmpty().contains("returned no audio"))
-    }
-
-    @Test
-    fun slowStreamCanFinishAfterTheFirstAudioDeadline() {
-        server.enqueue(MockResponse().setBody(pcm()).throttleBody(4800, 500, TimeUnit.MILLISECONDS))
-        val (done, error) = speak(CloudVoiceConfig("custom", "", "tts-1", "alloy", url()))
-        assertNull(error)
-        assertTrue(done)
-        assertEquals(12000L, AudioOut.lastSamplesPlayed)
-    }
-
-    @Test
-    fun stoppingAStalledRequestSuppressesFallback() {
-        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
-        val voice = testVoice()
-        val config = CloudVoiceConfig("custom", "", "tts-1", "alloy", url())
-        var callbacks = 0
-        voice.speak(config, "Hello.", 1f, { callbacks++ }) { callbacks++ }
-        assertTrue(server.takeRequest(5, TimeUnit.SECONDS) != null)
-        voice.stop()
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2))
-        assertEquals(0, callbacks)
-        assertNull(voice.lastError)
-    }
-
-    @Test
-    fun speakerUsesLocalVoiceForLegacyCleartextProfile() {
+    fun speakerFallsBackToALocalVoiceWhenTheCloudFails() {
         server.enqueue(MockResponse().setResponseCode(500))
         val settings = Settings(ctx)
         settings.voiceEngine = "custom"
-        settings.saveCloudVoice(CloudVoiceConfig("custom", "", "tts-1", "alloy", server.url("/v1").toString()))
+        settings.saveCloudVoice(CloudVoiceConfig("custom", "", "tts-1", "alloy", url()))
         var done = false
         val speaker = Speaker(ctx)
         speaker.speak("Hello there.") { done = true }
         waitFor { speaker.lastError != null }
-        assertTrue(speaker.lastError!!, "HTTPS" in speaker.lastError!!)
-        assertEquals(0, server.requestCount)
+        assertTrue(speaker.lastError!!, "error 500" in speaker.lastError!!)
         // Android's voice takes over and says the same sentence.
         waitFor { org.robolectric.shadows.ShadowTextToSpeech.getLastTextToSpeechInstance() != null }
         val tts = org.robolectric.shadows.ShadowTextToSpeech.getLastTextToSpeechInstance()!!

@@ -2,10 +2,6 @@ package com.jarvis.assistant.ui
 
 import android.os.Bundle
 import android.view.View
-import androidx.core.widget.doAfterTextChanged
-import com.jarvis.assistant.ai.AiMode
-import com.jarvis.assistant.ai.Endpoints
-import com.jarvis.assistant.ai.GeminiModels
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.jarvis.assistant.ApiKind
@@ -34,7 +30,7 @@ class ModelEditActivity : AppCompatActivity() {
         settings = Settings(this)
         existing = intent.getStringExtra(EXTRA_ID)?.let { id -> settings.profiles().firstOrNull { it.id == id } }
 
-        ui.pageTitle.text = getString(if (existing == null) R.string.add_model else R.string.edit_model)
+        ui.pageTitle.text = if (existing == null) "Add model" else "Edit model"
         ui.delete.visibility = if (existing == null) View.GONE else View.VISIBLE
         ui.back.setOnClickListener { finish() }
         ui.delete.setOnClickListener { confirmDelete() }
@@ -42,15 +38,15 @@ class ModelEditActivity : AppCompatActivity() {
         ui.saveButton.setOnClickListener { save() }
 
         PROVIDERS.forEach { ui.providerChips.addChoice(it.label.substringBefore(" ("), it.id) }
-        efforts.forEach { ui.effortChips.addChoice(EFFORTS[it]?.let(::getString) ?: it.replaceFirstChar(Char::uppercase), it) }
+        efforts.forEach { ui.effortChips.addChoice(if (it == "xhigh") "X-High" else it.replaceFirstChar(Char::uppercase), it) }
 
         val start = existing
         if (start != null) {
             preset = start.preset
             ui.name.setText(start.name)
-            ui.apiKey.setText(start.toConfig().apiKey)
+            ui.apiKey.setText(start.apiKey)
             ui.model.setText(start.model)
-            ui.baseUrl.setText(start.toConfig().baseUrl)
+            ui.baseUrl.setText(start.baseUrl)
             ui.effortChips.select(start.effort)
             ui.primarySwitch.isChecked = settings.primaryId == start.id
         } else {
@@ -61,16 +57,9 @@ class ModelEditActivity : AppCompatActivity() {
         ui.providerChips.select(preset.id)
         showFieldsFor(preset)
 
-        var lastUrl = ui.baseUrl.text.toString()
-        ui.baseUrl.doAfterTextChanged {
-            val next = it.toString()
-            if (!Endpoints.sameOrigin(lastUrl, next)) ui.apiKey.text?.clear()
-            lastUrl = next
-        }
         ui.providerChips.setOnCheckedStateChangeListener { _, _ ->
             val next = PROVIDERS.firstOrNull { it.id == ui.providerChips.selectedTag } ?: return@setOnCheckedStateChangeListener
             if (next == preset) return@setOnCheckedStateChangeListener
-            ui.apiKey.text?.clear()
             applyPresetDefaults(next, previous = preset)
             preset = next
             showFieldsFor(next)
@@ -83,7 +72,7 @@ class ModelEditActivity : AppCompatActivity() {
         fun untouched(current: String, oldDefault: String?) = current.isBlank() || current == oldDefault
         if (untouched(ui.name.text.toString(), previous?.label?.substringBefore(" ("))) ui.name.setText(next.label.substringBefore(" ("))
         if (untouched(ui.model.text.toString(), previous?.defaultModel)) ui.model.setText(next.defaultModel)
-        ui.baseUrl.setText(next.defaultBaseUrl)
+        if (untouched(ui.baseUrl.text.toString(), previous?.defaultBaseUrl)) ui.baseUrl.setText(next.defaultBaseUrl)
     }
 
     private fun showFieldsFor(p: ProviderPreset) {
@@ -91,30 +80,23 @@ class ModelEditActivity : AppCompatActivity() {
         // Cloud providers have a fixed address, so only local/custom servers show it.
         ui.baseUrlLayout.visibility = if (local) View.VISIBLE else View.GONE
         ui.apiKeyLayout.visibility = if (p.needsKey || p.id == "custom") View.VISIBLE else View.GONE
-        ui.apiKeyLayout.hint = getString(if (p.needsKey) R.string.api_key else R.string.api_key_optional)
+        ui.apiKeyLayout.hint = if (p.needsKey) "API key" else "API key (optional)"
         ui.effortSection.visibility = if (p.kind == ApiKind.ANTHROPIC) View.VISIBLE else View.GONE
-        ui.providerHint.text = HINTS[p.id]?.let(::getString).orEmpty()
+        ui.providerHint.text = HINTS[p.id] ?: ""
     }
 
     private fun current(): ModelProfile? {
         ui.apiKeyLayout.error = null
         ui.name.error = null
-        val url = if (preset.needsKey) preset.defaultBaseUrl else ui.baseUrl.text.toString().trim().ifBlank { preset.defaultBaseUrl }
-        if (!Endpoints.secure(url)) {
-            ui.baseUrlLayout.error = "Use an HTTPS address with a trusted certificate."
-            return null
-        }
-        ui.baseUrlLayout.error = null
-        val key = if (preset.needsKey || preset.id == "custom") ui.apiKey.text.toString().trim() else ""
-        // Gemini picks its own model when the field is left empty or says "auto".
-        val model = ui.model.text.toString().trim().ifBlank { if (preset.id == "gemini") GeminiModels.AUTO else "" }
-        if (preset.needsKey && key.isBlank()) { ui.apiKeyLayout.error = getString(R.string.paste_api_key); return null }
-        if (model.isBlank()) { ui.model.error = getString(R.string.enter_model_id); return null }
+        val key = ui.apiKey.text.toString().trim()
+        val model = ui.model.text.toString().trim()
+        if (preset.needsKey && key.isBlank()) { ui.apiKeyLayout.error = "Paste your API key"; return null }
+        if (model.isBlank()) { ui.model.error = "Enter the model ID"; return null }
         return ModelProfile(
             id = existing?.id ?: java.util.UUID.randomUUID().toString(),
             name = ui.name.text.toString().trim().ifBlank { preset.label.substringBefore(" (") },
             providerId = preset.id,
-            baseUrl = url,
+            baseUrl = ui.baseUrl.text.toString().trim().ifBlank { preset.defaultBaseUrl },
             apiKey = key,
             model = model,
             effort = ui.effortChips.selectedTag ?: "medium",
@@ -122,25 +104,19 @@ class ModelEditActivity : AppCompatActivity() {
     }
 
     private fun test() {
-        if (settings.aiMode == AiMode.OFFLINE) {
-            ui.testResult.visibility = View.VISIBLE
-            ui.testResult.setTextColor(color(R.color.danger))
-            ui.testResult.setText(R.string.mode_offline_hint)
-            return
-        }
         val profile = current() ?: return
         ui.testButton.isEnabled = false
-        ui.testButton.setText(R.string.testing)
+        ui.testButton.text = "Testing…"
         ui.testResult.visibility = View.GONE
         Thread {
             val result = runCatching { Llm.test(profile.toConfig()) }
             runOnUiThread {
                 ui.testButton.isEnabled = true
-                ui.testButton.setText(R.string.test_connection)
+                ui.testButton.text = "Test connection"
                 ui.testResult.visibility = View.VISIBLE
                 result.onSuccess {
                     ui.testResult.setTextColor(color(R.color.ok))
-                    ui.testResult.text = getString(R.string.test_ok, profile.name, it.take(60))
+                    ui.testResult.text = "✓ Connected. ${profile.name} replied: “${it.take(60)}”"
                 }.onFailure {
                     ui.testResult.setTextColor(color(R.color.danger))
                     ui.testResult.text = "✗ ${it.message?.take(300) ?: it.javaClass.simpleName}"
@@ -159,10 +135,10 @@ class ModelEditActivity : AppCompatActivity() {
     private fun confirmDelete() {
         val profile = existing ?: return
         MaterialAlertDialogBuilder(this)
-            .setTitle(getString(R.string.delete_model_title, profile.name))
-            .setMessage(R.string.delete_model_message)
-            .setNegativeButton(R.string.cancel, null)
-            .setPositiveButton(R.string.delete) { _, _ ->
+            .setTitle("Delete ${profile.name}?")
+            .setMessage("Jarvis will stop using this model.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Delete") { _, _ ->
                 settings.deleteProfile(profile.id)
                 finish()
             }
@@ -171,19 +147,15 @@ class ModelEditActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_ID = "id"
-        private val EFFORTS = mapOf(
-            "low" to R.string.effort_low, "medium" to R.string.effort_medium, "high" to R.string.effort_high,
-            "xhigh" to R.string.effort_xhigh, "max" to R.string.effort_max,
-        )
         private val HINTS = mapOf(
-            "anthropic" to R.string.help_anthropic,
-            "openai" to R.string.help_openai,
-            "lmstudio" to R.string.help_lmstudio,
-            "ollama" to R.string.help_ollama,
-            "openrouter" to R.string.help_openrouter,
-            "gemini" to R.string.help_gemini,
-            "groq" to R.string.help_groq,
-            "custom" to R.string.help_custom,
+            "anthropic" to "Get an API key at console.anthropic.com → API Keys. Low effort makes phone tasks noticeably faster.",
+            "openai" to "Get an API key at platform.openai.com → API keys. Use any model that supports tool calling.",
+            "lmstudio" to "On your computer: open LM Studio → Developer → start the server and turn on \"Serve on Local Network\". Enter your computer's IP address below and load a model that supports tool calling (e.g. Qwen).",
+            "ollama" to "On your computer, start Ollama with OLLAMA_HOST=0.0.0.0 so the phone can reach it, then enter your computer's IP address below. Use a model that supports tool calling.",
+            "openrouter" to "Get an API key at openrouter.ai/keys. Use any model ID listed on the site.",
+            "gemini" to "Get an API key at aistudio.google.com → Get API key.",
+            "groq" to "Get an API key at console.groq.com/keys.",
+            "custom" to "Any server with an OpenAI-compatible /chat/completions endpoint and tool calling.",
         )
     }
 }

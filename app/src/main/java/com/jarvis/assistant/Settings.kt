@@ -2,8 +2,6 @@ package com.jarvis.assistant
 
 import android.content.Context
 import com.jarvis.assistant.ai.AiMode
-import com.jarvis.assistant.ai.Endpoints
-import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -24,13 +22,12 @@ data class ProviderPreset(
 val PROVIDERS = listOf(
     ProviderPreset("anthropic", "Claude (Anthropic)", ApiKind.ANTHROPIC, "https://api.anthropic.com", "claude-opus-5-5", true),
     ProviderPreset("openai", "OpenAI", ApiKind.OPENAI_COMPATIBLE, "https://api.openai.com/v1", "gpt-5", true),
-    ProviderPreset("lmstudio", "LM Studio (local)", ApiKind.OPENAI_COMPATIBLE, "https://192.168.1.100:1234/v1", "local-model", false),
-    ProviderPreset("ollama", "Ollama (local)", ApiKind.OPENAI_COMPATIBLE, "https://192.168.1.100:11434/v1", "qwen2.5:14b", false),
+    ProviderPreset("lmstudio", "LM Studio (local)", ApiKind.OPENAI_COMPATIBLE, "http://192.168.1.100:1234/v1", "local-model", false),
+    ProviderPreset("ollama", "Ollama (local)", ApiKind.OPENAI_COMPATIBLE, "http://192.168.1.100:11434/v1", "qwen2.5:14b", false),
     ProviderPreset("openrouter", "OpenRouter", ApiKind.OPENAI_COMPATIBLE, "https://openrouter.ai/api/v1", "anthropic/claude-opus-5-5", true),
-    // "auto": Jarvis picks the newest supported Gemini model for the key (see GeminiModels); a model ID can still be typed.
-    ProviderPreset("gemini", "Google Gemini", ApiKind.OPENAI_COMPATIBLE, "https://generativelanguage.googleapis.com/v1beta/openai", "auto", true),
+    ProviderPreset("gemini", "Google Gemini", ApiKind.OPENAI_COMPATIBLE, "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash", true),
     ProviderPreset("groq", "Groq", ApiKind.OPENAI_COMPATIBLE, "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", true),
-    ProviderPreset("custom", "Custom (OpenAI-compatible)", ApiKind.OPENAI_COMPATIBLE, "https://localhost:8080/v1", "", false),
+    ProviderPreset("custom", "Custom (OpenAI-compatible)", ApiKind.OPENAI_COMPATIBLE, "http://localhost:8080/v1", "", false),
 )
 
 /** A model the user has saved. Several can exist; one is primary, the rest are fallbacks in order. */
@@ -42,35 +39,18 @@ data class ModelProfile(
     val apiKey: String,
     val model: String,
     val effort: String = "medium",
-    internal val runtimeClient: OkHttpClient? = null,
 ) {
     val preset get() = PROVIDERS.firstOrNull { it.id == providerId } ?: PROVIDERS.last()
-    fun toConfig(): ProviderConfig {
-        val fixed = preset.needsKey
-        val url = if (fixed) preset.defaultBaseUrl else baseUrl
-        val key = when {
-            fixed && !Endpoints.sameOrigin(baseUrl, url) -> ""
-            !fixed && providerId != "custom" -> ""
-            else -> apiKey
-        }
-        return ProviderConfig(preset, url, key, model, if (preset.kind == ApiKind.ANTHROPIC) effort else "", runtimeClient)
-    }
+    fun toConfig() = ProviderConfig(preset, baseUrl, apiKey, model, if (preset.kind == ApiKind.ANTHROPIC) effort else "")
 
     fun toJson(): JSONObject = JSONObject()
         .put("id", id).put("name", name).put("provider", providerId).put("base", baseUrl)
-        .put("key", apiKey).put("keyProvider", providerId).put("keyOrigin", Endpoints.credentialOrigin(baseUrl))
-        .put("model", model).put("effort", effort)
+        .put("key", apiKey).put("model", model).put("effort", effort)
 
     companion object {
         fun fromJson(o: JSONObject) = ModelProfile(
             o.getString("id"), o.optString("name"), o.optString("provider", "custom"), o.optString("base"),
-            o.optString("key").takeIf {
-                // Models saved before keys were tied to their provider and address have neither field; their key was
-                // saved with this provider and address, so it is kept (it was silently dropped, which made a working
-                // Gemini model report "no API key" after updating).
-                !o.has("keyProvider") || (o.optString("keyProvider") == o.optString("provider") &&
-                    o.optString("keyOrigin") == Endpoints.credentialOrigin(o.optString("base")))
-            }.orEmpty(), o.optString("model"), o.optString("effort", "medium"),
+            o.optString("key"), o.optString("model"), o.optString("effort", "medium"),
         )
     }
 }
@@ -83,7 +63,6 @@ data class ProviderConfig(
     val model: String,
     /** Claude only: "low" | "medium" | "high" | "xhigh" | "max" | "" (omit). */
     val effort: String,
-    internal val runtimeClient: OkHttpClient? = null,
 )
 
 class Settings(context: Context) {
@@ -95,14 +74,8 @@ class Settings(context: Context) {
 
     /** Whether the model may request screenshots (needs a vision-capable model and Android 11+). */
     var allowScreenshots: Boolean
-        get() = prefs.getBoolean("screenshots", true) // on by default, as in the first versions
+        get() = prefs.getBoolean("screenshots", true)
         set(v) = prefs.edit().putBoolean("screenshots", v).apply()
-
-    var customWakePhrase: String
-        get() = prefs.getString("custom_wake_phrase", "").orEmpty()
-        set(v) = prefs.edit().putString("custom_wake_phrase", v).apply()
-
-    val wakePromptPhrase get() = customWakePhrase.ifEmpty { com.jarvis.assistant.voice.WakePhrase.DEFAULT }
 
     var wakeWordEnabled: Boolean
         get() = prefs.getBoolean("wake_enabled", true)
@@ -122,29 +95,10 @@ class Settings(context: Context) {
         get() = prefs.getString("notes", "")!!
         set(v) = prefs.edit().putString("notes", v).apply()
 
-    /** The user's own app tips, one per line as "App name: tip". See [com.jarvis.assistant.agent.AppTips]. */
-    var appTips: String
-        get() = prefs.getString("app_tips", "")!!
-        set(v) = prefs.edit().putString("app_tips", v).apply()
-
     /** Show the task island at the top of the screen while Jarvis works. */
     var showIsland: Boolean
         get() = prefs.getBoolean("island", true)
         set(v) = prefs.edit().putBoolean("island", v).apply()
-
-    /** Show the floating bubble over other apps (tap to talk). */
-    var showBubble: Boolean
-        get() = prefs.getBoolean("bubble", true)
-        set(v) = prefs.edit().putBoolean("bubble", v).apply()
-
-    /** Where the bubble was left: which side, and how far down the screen (0 top, 1 bottom). */
-    var bubbleOnLeft: Boolean
-        get() = prefs.getBoolean("bubble_left", false)
-        set(v) = prefs.edit().putBoolean("bubble_left", v).apply()
-
-    var bubbleY: Float
-        get() = prefs.getFloat("bubble_y", 0.4f)
-        set(v) = prefs.edit().putFloat("bubble_y", v).apply()
 
     var onboarded: Boolean
         get() = prefs.getBoolean("onboarded", false)
@@ -216,7 +170,7 @@ class Settings(context: Context) {
 
     /**
      * "kokoro" (natural on-device neural voice), "system" (Android text-to-speech), or the id of a
-     * cloud voice in [CLOUD_VOICES] ("openai", "gemini", "elevenlabs", "fish", "custom").
+     * cloud voice in [CLOUD_VOICES] ("openai", "elevenlabs", "fish", "custom").
      */
     var voiceEngine: String
         get() = prefs.getString("voice_engine", "kokoro")!!
@@ -236,16 +190,10 @@ class Settings(context: Context) {
         val preset = CLOUD_VOICES.first { it.id == id }
         return CloudVoiceConfig(
             id = id,
-            apiKey = prefs.getString("tts_${id}_key", "")!!.ifEmpty {
-                when (id) {
-                    "openai" -> keyFromModels("openai")
-                    "gemini" -> keyFromModels("gemini")
-                    else -> ""
-                }
-            },
+            apiKey = prefs.getString("tts_${id}_key", "")!!.ifEmpty { if (id == "openai") openAiKeyFromModels() else "" },
             model = prefs.getString("tts_${id}_model", "")!!.ifEmpty { preset.defaultModel },
             voice = prefs.getString("tts_${id}_voice", null) ?: preset.defaultVoice,
-            baseUrl = if (preset.editableUrl) prefs.getString("tts_${id}_url", "")!!.ifEmpty { preset.defaultBaseUrl } else preset.defaultBaseUrl,
+            baseUrl = prefs.getString("tts_${id}_url", "")!!.ifEmpty { preset.defaultBaseUrl },
         )
     }
 
@@ -258,9 +206,9 @@ class Settings(context: Context) {
             .apply()
     }
 
-    /** Re-use the key of an OpenAI or Gemini model the user already added, so they don't have to paste it twice. */
-    private fun keyFromModels(provider: String): String =
-        modelsInOrder().filter { it.providerId == provider }.firstNotNullOfOrNull { it.toConfig().apiKey.ifBlank { null } }.orEmpty()
+    /** Re-use the key of an OpenAI model the user already added, so they don't have to paste it twice. */
+    private fun openAiKeyFromModels(): String =
+        modelsInOrder().firstOrNull { it.providerId == "openai" && it.apiKey.isNotBlank() }?.apiKey.orEmpty()
 
     // ---- Conversation ----
 
@@ -308,43 +256,6 @@ class Settings(context: Context) {
         get() = prefs.getString("termux_script", DEFAULT_TERMUX_SCRIPT) ?: DEFAULT_TERMUX_SCRIPT
         set(v) = prefs.edit().putString("termux_script", v.ifBlank { DEFAULT_TERMUX_SCRIPT }).apply()
 
-    /** Local date (yyyy-MM-dd) of the last daily greeting. Kept across restarts so Jarvis greets once per day. */
-    var lastGreetingDate: String?
-        get() = prefs.getString("last_greeting_date", null)
-        set(v) = prefs.edit().putString("last_greeting_date", v).apply()
-
-    /** Speak a chat answer sentence by sentence as it is written, instead of waiting for the whole answer. */
-    var streamReplies: Boolean
-        get() = prefs.getBoolean("stream_replies", true)
-        set(v) = prefs.edit().putBoolean("stream_replies", v).apply()
-
-    /** Save the latest 100 eligible tasks and their replay steps on this device. */
-    var rememberTasks: Boolean
-        get() = prefs.getBoolean("remember_tasks", true)
-        set(v) = prefs.edit().putBoolean("remember_tasks", v).apply()
-
-    // ---- On-device model runtime (llama-server shipped inside the app) ----
-
-    /** Use the model server that ships inside the app. Turn off to rely on Termux or cloud models only. */
-    var embeddedRuntimeEnabled: Boolean
-        get() = prefs.getBoolean("embedded_runtime", true)
-        set(v) = prefs.edit().putBoolean("embedded_runtime", v).apply()
-
-    /** Random key the app uses to talk to its own model server; no other app knows it. */
-    var runtimeApiKey: String
-        get() = prefs.getString("runtime_key", "") ?: ""
-        set(v) = prefs.edit().putString("runtime_key", v).apply()
-
-    /** Minutes without a request before the model is unloaded to free about 1 GB of memory. 0 = keep it loaded. */
-    var runtimeKeepWarmMinutes: Int
-        get() = prefs.getInt("runtime_keep_warm_min", 20)
-        set(v) = prefs.edit().putInt("runtime_keep_warm_min", v.coerceAtLeast(0)).apply()
-
-    /** Allow the 1 GB model download on mobile data. Off by default: it waits for Wi-Fi. */
-    var downloadModelOnMobile: Boolean
-        get() = prefs.getBoolean("model_download_mobile", false)
-        set(v) = prefs.edit().putBoolean("model_download_mobile", v).apply()
-
     companion object {
         const val DEFAULT_TERMUX_SCRIPT = "/data/data/com.termux/files/home/.jarvis/start-llama.sh"
     }
@@ -359,9 +270,9 @@ data class CloudVoicePreset(
     val defaultVoice: String,
     val defaultBaseUrl: String,
     /** Where to get a key. */
-    @androidx.annotation.StringRes val keyHint: Int,
+    val keyHint: String,
     /** What to put in the voice field. */
-    @androidx.annotation.StringRes val voiceHint: Int,
+    val voiceHint: String,
     val needsKey: Boolean = true,
     val editableUrl: Boolean = false,
 )
@@ -370,29 +281,23 @@ data class CloudVoicePreset(
 val CLOUD_VOICES = listOf(
     CloudVoicePreset(
         "openai", "OpenAI", "gpt-4o-mini-tts", "onyx", "https://api.openai.com/v1",
-        keyHint = R.string.openai_key_hint,
-        voiceHint = R.string.openai_voice_hint,
-    ),
-    CloudVoicePreset(
-        // Gemini's own voices. "auto" picks the newest speech model for the key; the key of a Gemini model is reused.
-        "gemini", "Google Gemini", "auto", "Charon", "https://generativelanguage.googleapis.com/v1beta",
-        keyHint = R.string.gemini_voice_key_hint,
-        voiceHint = R.string.gemini_voice_voice_hint,
+        keyHint = "Get a key at platform.openai.com → API keys. If you've added an OpenAI model, its key is used automatically.",
+        voiceHint = "alloy, ash, ballad, coral, echo, fable, onyx, nova, sage, shimmer or verse",
     ),
     CloudVoicePreset(
         "elevenlabs", "ElevenLabs", "eleven_flash_v2_5", "JBFqnCBsd6RMkjVDRZzb", "https://api.elevenlabs.io/v1",
-        keyHint = R.string.elevenlabs_key_hint,
-        voiceHint = R.string.elevenlabs_voice_hint,
+        keyHint = "Get a key at elevenlabs.io → Developers → API keys.",
+        voiceHint = "A voice ID from your ElevenLabs voice library. The default is George, a warm British voice.",
     ),
     CloudVoicePreset(
         "fish", "Fish Audio", "s2.1-pro", "", "https://api.fish.audio/v1",
-        keyHint = R.string.fish_key_hint,
-        voiceHint = R.string.fish_voice_hint,
+        keyHint = "Get a key at fish.audio → API keys.",
+        voiceHint = "The ID of a voice on fish.audio (open the voice and copy the ID from its page). Leave empty for the default voice.",
     ),
     CloudVoicePreset(
-        "custom", "Custom", "tts-1", "alloy", "https://192.168.1.10:8880/v1",
-        keyHint = R.string.custom_voice_key_hint,
-        voiceHint = R.string.custom_voice_voice_hint,
+        "custom", "Custom", "tts-1", "alloy", "http://192.168.1.10:8880/v1",
+        keyHint = "Any server with an OpenAI-compatible /audio/speech endpoint, such as Kokoro-FastAPI on your computer. A key is optional.",
+        voiceHint = "The voice name your server expects.",
         needsKey = false, editableUrl = true,
     ),
 )

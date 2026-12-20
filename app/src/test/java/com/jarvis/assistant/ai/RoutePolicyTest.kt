@@ -33,9 +33,8 @@ class RoutePolicyTest {
         assertEquals("groq", ids(RoutePolicy.order(all, AiMode.AUTO, true, TaskKind.AGENT, "send a message"))[0])
     }
 
-    @Test fun autoAsksYourCloudModelFirstWhenOnline() {
-        // Short questions used to go to the on-device model first, which loaded 1 GB on the phone for a worse answer.
-        assertEquals(listOf("groq", "gemini", "qwen"), ids(RoutePolicy.order(all, AiMode.AUTO, true, TaskKind.CHAT, "what is two plus two")))
+    @Test fun autoKeepsShortSimpleChatLocal() {
+        assertEquals("qwen", ids(RoutePolicy.order(all, AiMode.AUTO, true, TaskKind.CHAT, "what is two plus two"))[0])
     }
 
     @Test fun autoSendsHardCurrentOrHindiChatToCloud() {

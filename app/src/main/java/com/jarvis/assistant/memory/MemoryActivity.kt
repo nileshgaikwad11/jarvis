@@ -8,7 +8,6 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -21,7 +20,6 @@ import java.util.concurrent.Executors
  * delete it. All of it is stored on this phone only.
  */
 class MemoryActivity : AppCompatActivity() {
-    private val historyOnly by lazy { intent.getBooleanExtra(EXTRA_HISTORY, false) }
     private lateinit var store: MemoryStore
     private lateinit var list: ListView
     private lateinit var empty: TextView
@@ -40,8 +38,8 @@ class MemoryActivity : AppCompatActivity() {
                 addView(TextView(context).apply { setTextColor(color(R.color.text)); textSize = 16f })
                 addView(TextView(context).apply { setTextColor(color(R.color.text_dim)); textSize = 12f })
             }
-            (row.getChildAt(0) as TextView).text = MemoryLabels.title(this@MemoryActivity, item)
-            (row.getChildAt(1) as TextView).text = MemoryLabels.detail(this@MemoryActivity, item)
+            (row.getChildAt(0) as TextView).text = item.title
+            (row.getChildAt(1) as TextView).text = item.detail
             return row
         }
     }
@@ -56,18 +54,18 @@ class MemoryActivity : AppCompatActivity() {
             setPadding(dp(18), dp(24), dp(18), dp(12))
         }
         root.addView(TextView(this).apply {
-            text = getString(if (historyOnly) R.string.task_history else R.string.memories)
+            text = "Memories"
             textSize = 28f
             setTextColor(color(R.color.text))
         })
         root.addView(TextView(this).apply {
-            text = getString(if (historyOnly) R.string.history_intro else R.string.memories_intro)
+            text = "Things you asked Jarvis to remember, and app names you taught it. Tap a note to edit it, hold any row to delete it. They stay on this phone."
             textSize = 13f
             setTextColor(color(R.color.text_dim))
             setPadding(0, dp(6), 0, dp(12))
         })
         empty = TextView(this).apply {
-            text = getString(if (historyOnly) R.string.history_empty else R.string.memories_empty)
+            text = "Nothing saved yet. Try saying: \"Hey Jarvis, remember that I prefer short answers.\""
             setTextColor(color(R.color.text_dim))
             visibility = View.GONE
         }
@@ -79,7 +77,7 @@ class MemoryActivity : AppCompatActivity() {
         }
         root.addView(list)
         root.addView(TextView(this).apply {
-            text = getString(if (historyOnly) R.string.clear_history else R.string.delete_everything)
+            text = "Delete everything"
             setTextColor(color(R.color.danger))
             setPadding(0, dp(12), 0, dp(12))
             setOnClickListener { confirmClear() }
@@ -102,15 +100,9 @@ class MemoryActivity : AppCompatActivity() {
     }
 
     private fun refresh() {
-        if (isFinishing || isDestroyed) return
         io.execute {
-            val result = runCatching { if (historyOnly) store.history() else store.all() }
+            val loaded = runCatching { store.all() }.getOrDefault(emptyList())
             runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                val loaded = result.getOrElse {
-                    Toast.makeText(this, R.string.load_failed, Toast.LENGTH_SHORT).show()
-                    return@runOnUiThread
-                }
                 items = loaded
                 adapter.notifyDataSetChanged()
                 empty.visibility = if (loaded.isEmpty()) View.VISIBLE else View.GONE
@@ -119,56 +111,36 @@ class MemoryActivity : AppCompatActivity() {
     }
 
     private fun edit(item: MemoryStore.Item) {
-        if (item.kind == MemoryStore.Kind.TASK) {
-            TaskReplayDialog.forTask(item).show(supportFragmentManager, "task-replay")
-            return
-        }
         if (item.kind != MemoryStore.Kind.FACT) {
             confirmDelete(item)
             return
         }
         val input = EditText(this).apply { setText(item.title); setSelection(text.length) }
         AlertDialog.Builder(this)
-            .setTitle(R.string.edit_note)
+            .setTitle("Edit note")
             .setView(input)
-            .setPositiveButton(R.string.save) { _, _ ->
-                val text = input.text.toString()
-                updateStore { store.updateFact(item.id, text) }
+            .setPositiveButton("Save") { _, _ ->
+                io.execute { store.updateFact(item.id, input.text.toString()); refresh() }
             }
-            .setNegativeButton(R.string.cancel, null)
+            .setNegativeButton("Cancel", null)
             .show()
     }
 
     private fun confirmDelete(item: MemoryStore.Item) {
         AlertDialog.Builder(this)
-            .setMessage(getString(R.string.delete_memory, MemoryLabels.title(this, item)))
-            .setPositiveButton(R.string.delete) { _, _ -> updateStore { store.delete(item.kind, item.id) } }
-            .setNegativeButton(R.string.cancel, null)
+            .setMessage("Delete this memory?\n\n${item.title}")
+            .setPositiveButton("Delete") { _, _ -> io.execute { store.delete(item.kind, item.id); refresh() } }
+            .setNegativeButton("Cancel", null)
             .show()
     }
 
     private fun confirmClear() {
         AlertDialog.Builder(this)
-            .setMessage(if (historyOnly) R.string.confirm_clear_history else R.string.confirm_clear_all)
-            .setPositiveButton(R.string.delete) { _, _ ->
-                updateStore { if (historyOnly) store.clearHistory() else store.clearAll() }
-            }
-            .setNegativeButton(R.string.cancel, null)
+            .setMessage("Delete everything Jarvis remembers? This cannot be undone.")
+            .setPositiveButton("Delete everything") { _, _ -> io.execute { store.clearAll(); refresh() } }
+            .setNegativeButton("Cancel", null)
             .show()
     }
-
-    private fun updateStore(change: () -> Unit) {
-        io.execute {
-            val result = runCatching(change)
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                if (result.isSuccess) refresh()
-                else Toast.makeText(this, R.string.update_failed, Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    companion object { const val EXTRA_HISTORY = "task_history" }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun color(id: Int) = ContextCompat.getColor(this, id)
